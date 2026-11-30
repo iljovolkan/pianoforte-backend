@@ -4957,6 +4957,46 @@
         if(done) await done();
       });
   }
+
+  /* ---------- Масовно запишување од табела ---------- */
+  function schBulkEnroll(){
+    const ov = schModal('Запиши деца од табела',
+      '<p class="sch-mini" style="margin:0 0 8px;">Залепи редови: <b>ID на дете, ID на пакет, вкупна цена, платено досега</b> (одвоени со таб, како од Excel). Прво добиваш преглед — ништо не се запишува додека не потврдиш. Плаќањето е на 8 рати.</p>'
+      + '<textarea id="beText" class="login-input" rows="9" style="width:100%;font-family:monospace;font-size:12px;" placeholder="180&#9;10&#9;72000&#9;18000"></textarea>'
+      + '<div class="sch-bar" style="margin-top:8px;"><button class="sch-btn primary" id="bePreview">Преглед</button></div><div id="beOut"></div>');
+    const parse = ()=> ov.querySelector('#beText').value.split(/\r?\n/).map(l=>l.split('\t').map(x=>x.trim().replace(/\s/g,''))).filter(c=>c.length>=4 && /^\d+$/.test(c[0]))
+      .map(c=>({ child_id:Number(c[0]), package_id:Number(c[1]), total:Number(c[2]), paid:Number(c[3]||0) }));
+    const out = ov.querySelector('#beOut');
+    ov.querySelector('#bePreview').addEventListener('click', async ()=>{
+      const rows = parse(); if(!rows.length){ out.innerHTML = '<p style="color:var(--wine)">Нема валидни редови.</p>'; return; }
+      out.innerHTML = 'Се вчитува...';
+      try{
+        const d = await authApiCall('/finance/enroll-table', { method:'POST', body: JSON.stringify({ rows, dry_run:true }) });
+        const tr = d.items.map(i=> i.ok
+          ? '<tr><td>'+escapeHtml(i.child_name)+'</td><td>'+escapeHtml(i.package_name)+'</td><td class="num">'+fmtMoney(i.total)+'</td><td class="num">'+fmtMoney(i.paid)+'</td><td>'+i.paid_count+'/8 рати'+(i.leftover?'<div class="sch-mini">+'+fmtMoney(i.leftover)+' се одзема од следната</div>':'')+'</td><td>'+(i.group?escapeHtml(i.group):'<span class="sch-chip noplan">без група</span>')+'</td></tr>'
+          : '<tr><td>'+escapeHtml(i.child_name||('#'+i.child_id))+'</td><td colspan="5" style="color:var(--wine)">✗ '+escapeHtml(i.reason)+'</td></tr>').join('');
+        // разлика што недостасува во школската листа (за приходот)
+        const gaps = d.items.filter(i=>i.ok && i.roster_gap > 0);
+        const byProf = {}; gaps.forEach(g=>{ const k = (g.roster_professor || g.professor || '???').toUpperCase(); (byProf[k] = byProf[k] || []).push(g); });
+        const gapTxt = Object.keys(byProf).map(k=>k+'\n'+byProf[k].map(g=>g.child_name+'\t'+new Date().toISOString().slice(0,7)+'\t'+g.roster_gap+(g.in_roster?'':'\t'+g.total)).join('\n')).join('\n\n');
+        out.innerHTML = '<p class="sch-mini">Спремни: <b>'+d.ready+'</b> · Прескокнати: <b>'+d.skipped+'</b></p>'
+          + schTbl(['Дете','Пакет','Цена','Платено','Платени рати','Група'], tr, '')
+          + (d.ready ? '<div class="sch-bar" style="margin-top:10px;"><button class="sch-btn primary" id="beGo">Запиши ги '+d.ready+' деца</button></div>' : '')
+          + (gaps.length ? '<p class="sch-mini" style="margin-top:12px;">По запишувањето: за овие деца платеното не е целосно во школската листа (приходот се брои оттаму). Залепи го ова во „Додај нови уплати“:</p><textarea class="login-input" rows="6" readonly style="width:100%;font-family:monospace;font-size:12px;">'+escapeHtml(gapTxt)+'</textarea>' : '');
+        const go = out.querySelector('#beGo');
+        if(go) go.addEventListener('click', async ()=>{
+          if(!confirm('Да се запишат '+d.ready+' деца?')) return;
+          go.disabled = true; go.textContent = 'Се запишува...';
+          try{
+            const r = await authApiCall('/finance/enroll-table', { method:'POST', body: JSON.stringify({ rows, dry_run:false }) });
+            SCH.students = null;
+            out.insertAdjacentHTML('afterbegin', '<p><b>Запишани: '+r.done+' · Неуспешни: '+r.failed+'</b></p>'+(r.results.filter(x=>!x.ok).map(x=>'<div style="color:var(--wine);font-size:13px;">✗ '+escapeHtml(x.child_name||x.child_id)+': '+escapeHtml(x.error)+'</div>').join('')));
+            go.remove();
+          }catch(err){ alert(err.message||'Грешка.'); go.disabled = false; go.textContent = 'Обиди се повторно'; }
+        });
+      }catch(err){ out.innerHTML = '<p style="color:var(--wine)">'+escapeHtml(err.message||'Грешка')+'</p>'; }
+    });
+  }
   function schProfOptions(rows, sel){
     const set = {}; rows.forEach(r=>{ if(r) set[r] = 1; });
     return '<option value="">Сите професори</option>' + Object.keys(set).sort().map(p=>'<option value="'+escapeHtml(p)+'"'+(sel===p?' selected':'')+'>'+escapeHtml(p)+'</option>').join('');
@@ -4978,7 +5018,7 @@
     try{ SCH._rep = await authApiCall('/school/reports/pending'); }catch(e){ SCH._rep = { rows: [] }; }
     const repN = SCH._rep.rows.length;
     const top = '<div class="sch-bar"><button class="sch-btn'+(SCH.payMode==='reports'?' primary':'')+'" data-mode="reports">Пријавени плаќања'+(repN?' ('+repN+')':'')+'</button><button class="sch-btn'+(SCH.payMode==='due'?' primary':'')+'" data-mode="due">За наплата</button><button class="sch-btn'+(SCH.payMode==='log'?' primary':'')+'" data-mode="log">Дневник на уплати</button>'
-      + '<span style="flex:1"></span><button class="sch-btn" id="schAddPaysBtn">➕ Додај нови уплати (од листата)</button><button class="sch-btn" id="schEnrollBtn">➕ Запиши дете што плаќа</button></div>';
+      + '<span style="flex:1"></span><button class="sch-btn" id="schAddPaysBtn">➕ Додај нови уплати (од листата)</button><button class="sch-btn" id="schEnrollBtn">➕ Запиши дете што плаќа</button><button class="sch-btn" id="schBulkBtn">📥 Запиши од табела</button></div>';
     let inner = '';
     if(SCH.payMode === 'reports'){
       inner = '<div id="schRepBody">' + await schReportsView() + '</div>';
@@ -5000,6 +5040,7 @@
     body.querySelectorAll('button[data-mode]').forEach(b=>b.addEventListener('click', ()=>{ SCH.payMode = b.dataset.mode; renderSchoolPage(); }));
     document.getElementById('schAddPaysBtn').addEventListener('click', openAddPayments);
     document.getElementById('schEnrollBtn').addEventListener('click', ()=>openManualEnrollment());
+    document.getElementById('schBulkBtn').addEventListener('click', schBulkEnroll);
     if(SCH.payMode === 'reports'){
       const reload = async ()=>{ renderSchoolPage(); };
       body.querySelectorAll('button[data-confirm]').forEach(b=>b.addEventListener('click', ()=>{
