@@ -568,6 +568,76 @@ router.post('/manual-enrollment', async (req, res) => {
   catch (e) { res.status(e.http || 500).json({ error: e.message || 'Грешка.' }); }
 });
 
+// POST /finance/enroll-table  { rows: [{ child_id, package_id, total, paid }], dry_run }
+// Масовно запишување од табела на Искра: вкупна цена на 8 рати + колку е платено досега.
+// Платени рати = floor(платено / рата). Остатокот што не стигнува за цела рата се одзема од првата неплатена рата.
+// Со dry_run:true само враќа преглед — ништо не се запишува.
+router.post('/enroll-table', async (req, res) => {
+  try {
+    const dry = req.body.dry_run !== false;
+    const rows = Array.isArray(req.body.rows) ? req.body.rows : [];
+    if (!rows.length) return res.status(400).json({ error: 'Нема редови.' });
+    if (rows.length > 100) return res.status(400).json({ error: 'Најмногу 100 редови одеднаш.' });
+    const COUNT = 8;
+    const sy = schoolYearStr(defaultStartYear());
+    const items = [];
+    for (const r of rows) {
+      const child_id = Number(r.child_id), package_id = Number(r.package_id);
+      const total = Math.round(Number(r.total)), paid = Math.round(Number(r.paid) || 0);
+      const it = { child_id, package_id, total, paid, ok: false };
+      items.push(it);
+      if (!child_id || !package_id || !(total > 0) || paid < 0) { it.reason = 'Невалиден ред (дете/пакет/цена/платено).'; continue; }
+      const [[child]] = await pool.query('SELECT c.id, c.full_name FROM children c WHERE c.id = ?', [child_id]);
+      const [[pkg]] = await pool.query('SELECT id, name, instrument, is_combo FROM packages WHERE id = ?', [package_id]);
+      if (!child) { it.reason = 'Детето не постои.'; continue; }
+      if (!pkg) { it.reason = 'Пакетот не постои.'; continue; }
+      it.child_name = child.full_name; it.package_name = pkg.name;
+      const [[ex]] = await pool.query(
+        `SELECT s.id FROM subscriptions s JOIN packages p ON p.id = s.package_id
+         WHERE s.student_id = ? AND s.released = FALSE AND (s.package_id = ? OR (? IS NOT NULL AND p.instrument = ?)) LIMIT 1`,
+        [child_id, package_id, pkg.instrument || null, pkg.instrument || null]);
+      if (ex) { it.reason = 'Веќе има активна претплата за овој инструмент.'; continue; }
+      const per = Math.floor(total / COUNT);
+      let paidCount = Math.min(COUNT, Math.floor(paid / per));
+      let leftover = paidCount >= COUNT ? 0 : paid - paidCount * per;
+      if (paid > total) { it.reason = 'Платеното е поголемо од вкупната цена.'; continue; }
+      it.per_rata = per; it.paid_count = paidCount; it.leftover = leftover; it.remaining = total - paid;
+      const [grp] = await pool.query(
+        `SELECT g.name, u.full_name AS professor FROM group_members gm JOIN groups_table g ON g.id = gm.group_id JOIN users u ON u.id = g.professor_id
+         WHERE gm.student_id = ? AND (g.instrument = ? OR ? = 1) LIMIT 1`, [child_id, pkg.instrument, pkg.is_combo ? 1 : 0]);
+      it.group = grp[0] ? grp[0].name : null; it.professor = grp[0] ? grp[0].professor : null;
+      // колку од платеното е веќе во школската листа (приходот се брои преку листата)
+      const [rs] = await pool.query(
+        `SELECT r.id, r.professor_name, COALESCE(SUM(rp.amount),0) AS t FROM roster_students r
+         LEFT JOIN roster_payments rp ON rp.roster_id = r.id WHERE r.school_year = ? AND r.name_key = ? GROUP BY r.id`,
+        [sy, roster.nameKey(child.full_name)]);
+      it.in_roster = rs.length > 0;
+      it.roster_paid = rs.reduce((m, x) => Math.max(m, Number(x.t)), 0);
+      it.roster_gap = Math.max(0, paid - it.roster_paid);
+      it.roster_professor = rs[0] ? rs[0].professor_name : null;
+      it.ok = true;
+    }
+    if (dry) return res.json({ dry_run: true, ready: items.filter(i => i.ok).length, skipped: items.filter(i => !i.ok).length, items });
+
+    const results = [];
+    for (const it of items) {
+      if (!it.ok) { results.push({ child_id: it.child_id, child_name: it.child_name, ok: false, error: it.reason }); continue; }
+      try {
+        const out = await doManualEnrollment({ child_id: it.child_id, package_id: it.package_id, payment_plan: 'eight',
+          custom_total: it.total, custom_count: COUNT, paid_count: it.paid_count, method: 'other',
+          note: 'Платено според школската листа', start_date: '2026-09-01', send_invoice: false }, req.user.id);
+        if (it.leftover > 0) {
+          await pool.query(
+            `UPDATE installments SET amount = amount - ? WHERE subscription_id = ? AND status = 'pending' AND amount > ? ORDER BY installment_number ASC LIMIT 1`,
+            [it.leftover, out.subscription_id, it.leftover]);
+        }
+        results.push({ child_id: it.child_id, child_name: it.child_name, ok: true, subscription_id: out.subscription_id, paid_count: out.paid_count, group_linked: out.group_linked });
+      } catch (e) { results.push({ child_id: it.child_id, child_name: it.child_name, ok: false, error: e.message || 'Грешка.' }); }
+    }
+    res.json({ dry_run: false, done: results.filter(x => x.ok).length, failed: results.filter(x => !x.ok).length, results });
+  } catch (err) { console.error('enroll-table error:', err); res.status(500).json({ error: 'Грешка: ' + err.message }); }
+});
+
 // ── Масовно запишување (деца од листата со профил, без претплата) ──
 const BULK_PKG = { piano: 10, violin: 11, guitar: 12, drums: 13, izvorce: 29, izvorceCombo: 28 };
 const BULK_PROFS = {
