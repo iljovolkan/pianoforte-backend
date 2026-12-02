@@ -4927,12 +4927,18 @@
       + '<label>Начин на плаќање</label><select id="smMethod" class="login-select"><option value="bank"'+sel('bank')+'>Банка</option><option value="cash"'+sel('cash')+'>Кеш</option><option value="other"'+sel('other')+'>Друго</option></select>'
       + '<label>Датум на уплата</label><input type="date" id="smDate" class="login-input" value="'+(pre.date||todayIso())+'">'
       + '<label>Белешка (незадолжително)</label><input type="text" id="smNote" class="login-input" maxlength="200" value="'+escapeHtml(pre.note||'')+'">'
-      + '<label style="display:flex;gap:8px;align-items:center;margin-top:6px;"><input type="checkbox" id="smInvoice" checked> Испрати фактура на мејл на родителот</label>',
+      + '<div style="margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;font-size:13px;">'
+      + '<label style="display:flex;gap:8px;align-items:flex-start;margin:0 0 8px;"><input type="radio" name="smKind" value="list"'+(reportId?'':' checked')+'> <span><b>Платено порано</b> (според школската листа / веќе евидентирано)<br><span class="sch-mini">Само се означува платена. НЕ се праќа фактура и НЕ се брои како нов приход.</span></span></label>'
+      + '<label style="display:flex;gap:8px;align-items:flex-start;margin:0;"><input type="radio" name="smKind" value="now"'+(reportId?' checked':'')+'> <span><b>Платено сега</b> (нова уплата)<br><span class="sch-mini">Се брои како приход овој месец.</span></span></label>'
+      + '<label style="display:flex;gap:8px;align-items:center;margin-top:8px;"><input type="checkbox" id="smInvoice"> Испрати фактура на мејл на родителот (само за „Платено сега“)</label></div>',
       'Означи платена',
       async (ov)=>{
+        const kind = (ov.querySelector('input[name="smKind"]:checked') || {}).value || 'list';
+        const userNote = ov.querySelector('#smNote').value.trim();
         const out = await authApiCall('/finance/installments/' + instId + '/mark-paid', { method:'POST', body: JSON.stringify({
-          method: ov.querySelector('#smMethod').value, paid_date: ov.querySelector('#smDate').value,
-          note: ov.querySelector('#smNote').value.trim(), send_invoice: ov.querySelector('#smInvoice').checked }) });
+          method: kind === 'list' ? 'other' : ov.querySelector('#smMethod').value, paid_date: ov.querySelector('#smDate').value,
+          note: kind === 'list' ? 'Платено според школската листа' : userNote,
+          send_invoice: kind === 'now' && ov.querySelector('#smInvoice').checked }) });
         if(reportId){ try{ await authApiCall('/school/reports/' + reportId + '/resolve', { method:'POST' }); }catch(e){ console.warn('resolve report', e); } }
         alert(out.invoice_number ? 'Означено како платено. Фактура ' + out.invoice_number + (out.emailed ? ' е испратена на мејл.' : ' е издадена, но мејлот не е испратен.') : 'Означено како платено.');
         if(done) await done();
